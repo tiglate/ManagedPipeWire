@@ -12,10 +12,15 @@ usage() {
 }
 
 case "$action" in
-    build|test|pack|clean)
+    build|test|clean)
         shift
         cd "$repo_root"
         exec dotnet "$action" ManagedPipeWire.slnx --configuration "$configuration" "$@"
+        ;;
+    pack)
+        shift
+        cd "$repo_root"
+        exec dotnet pack src/ManagedPipeWire/ManagedPipeWire.csproj --configuration "$configuration" "$@"
         ;;
     format)
         shift

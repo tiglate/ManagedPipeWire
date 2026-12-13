@@ -14,8 +14,11 @@ switch -CaseSensitive ($action) {
         Show-Usage
         exit 0
     }
-    { $_ -cin 'build', 'test', 'pack', 'clean' } {
+    { $_ -cin 'build', 'test', 'clean' } {
         $command = @($action, 'ManagedPipeWire.slnx', '--configuration', $configuration) + $arguments
+    }
+    'pack' {
+        $command = @('pack', 'src/ManagedPipeWire/ManagedPipeWire.csproj', '--configuration', $configuration) + $arguments
     }
     'format' {
         $command = @('format', 'whitespace', 'ManagedPipeWire.slnx') + $arguments
