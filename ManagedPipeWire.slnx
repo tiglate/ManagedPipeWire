@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ManagedPipeWire/ManagedPipeWire.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ManagedPipeWire.Tests/ManagedPipeWire.Tests.csproj" />
+  </Folder>
+</Solution>
