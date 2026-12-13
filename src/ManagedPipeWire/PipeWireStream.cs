@@ -22,11 +22,12 @@ public sealed unsafe class PipeWireStream : IDisposable
 
     private static readonly Lazy<bool> Initialization = new(() =>
     {
+        if (PipeWireRuntime.GetLibraryProblem() is { } problem) throw problem;
         NativeMethods.PwInit(0, 0);
         return true;
     });
 
-    private readonly RenderCallback render;
+    private readonly Func<Span<float>, object?> render;
     private readonly object lifetimeGate = new();
     private readonly ManualResetEventSlim readyGate = new(false);
     private GCHandle selfHandle;
@@ -38,33 +39,43 @@ public sealed unsafe class PipeWireStream : IDisposable
     private volatile uint sampleRate = FormatChooser.PreferredRate;
     private volatile bool disposed;
     private volatile Exception? failure;
+    private volatile int queueError;
     private long framesWritten;
-    private Action? drainCompleted;
-    private int drainRequested;
-    private int drainGeneration;
-    private int draining;
+    private volatile object? queuedEnd;
+    private bool drainRequested;
+    private volatile bool drained;
 
     /// <summary>Opens a stream routed to the session manager's default audio sink.</summary>
     /// <param name="render">The realtime callback supplying stereo floating-point PCM.</param>
     /// <param name="nodeName">The stream name shown by PipeWire and desktop mixers.</param>
     /// <exception cref="ArgumentNullException">A required argument is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="nodeName"/> is empty or whitespace.</exception>
-    /// <exception cref="PlatformNotSupportedException">The platform does not support this PipeWire binding.</exception>
+    /// <exception cref="PlatformNotSupportedException">The platform or installed PipeWire version is unsupported.</exception>
     /// <exception cref="DllNotFoundException">The native PipeWire library is missing.</exception>
     /// <exception cref="IOException">The PipeWire socket, stream, or thread loop could not be opened.</exception>
     public PipeWireStream(RenderCallback render, string nodeName = "ManagedPipeWire")
+        : this(Adapt(render), nodeName)
+    {
+    }
+
+    private static Func<Span<float>, object?> Adapt(RenderCallback render)
     {
         ArgumentNullException.ThrowIfNull(render);
+        return output =>
+        {
+            render(output);
+            return null;
+        };
+    }
+
+    internal static PipeWireStream OpenPlayback(Func<Span<float>, object?> render, string nodeName) => new(render, nodeName);
+
+    private PipeWireStream(Func<Span<float>, object?> render, string nodeName)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(nodeName);
         if (!OperatingSystem.IsLinux() || !BitConverter.IsLittleEndian)
             throw new PlatformNotSupportedException("ManagedPipeWire requires little-endian Linux.");
         this.render = render;
-
-        string? socketPath = PipeWireRuntime.SocketPath();
-        if (socketPath is null || !File.Exists(socketPath))
-        {
-            throw new IOException("There is no PipeWire socket to connect to.");
-        }
 
         bool succeeded = false;
         try
@@ -99,6 +110,7 @@ public sealed unsafe class PipeWireStream : IDisposable
             {
                 nint paramPtr = (nint)formatPtr;
                 uint flags = NativeMethods.PwStreamFlagAutoconnect
+                    | NativeMethods.PwStreamFlagInactive
                     | NativeMethods.PwStreamFlagMapBuffers
                     | NativeMethods.PwStreamFlagRtProcess;
                 int connectResult = NativeMethods.PwStreamConnect(
@@ -137,12 +149,12 @@ public sealed unsafe class PipeWireStream : IDisposable
     public static int Channels => AudioChannels.Channels;
 
     /// <summary>The failure that stopped the stream, if any.</summary>
-    public Exception? Failure => failure;
+    public Exception? Failure => failure ?? (queueError < 0 ? new IOException($"PipeWire could not queue audio (error {queueError}).") : null);
 
-    /// <summary>True once the stream is ready to play.</summary>
-    public bool Ready => ready;
+    /// <summary>True when PipeWire has bound the stream and the stream is usable.</summary>
+    public bool Ready => ready && !disposed && failure is null && queueError == 0;
 
-    /// <summary>Gets the total number of frames submitted while the stream was running.</summary>
+    /// <summary>Gets the total number of frames rendered by the callback and successfully submitted to PipeWire.</summary>
     public long FramesWritten => Interlocked.Read(ref framesWritten);
 
     /// <summary>Waits for the daemon to bind the stream so playback can start.</summary>
@@ -151,56 +163,46 @@ public sealed unsafe class PipeWireStream : IDisposable
     /// <exception cref="TimeoutException">The stream was not ready before the timeout elapsed.</exception>
     /// <exception cref="InvalidOperationException">The stream failed during setup.</exception>
     /// <exception cref="ObjectDisposedException">The stream has been disposed.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The timeout is outside the range supported by <see cref="ManualResetEventSlim.Wait(TimeSpan)"/>.</exception>
     public bool WaitUntilReady(TimeSpan timeout)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        DateTime deadline = DateTime.UtcNow.Add(timeout);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (failure is { } error)
-            {
-                throw new InvalidOperationException("The PipeWire stream could not be set up.", error);
-            }
-            if (Ready) return true;
-            TimeSpan remaining = deadline - DateTime.UtcNow;
-            if (remaining <= TimeSpan.Zero) break;
-            readyGate.Wait(remaining < TimeSpan.FromMilliseconds(50) ? remaining : TimeSpan.FromMilliseconds(50));
-        }
-        if (failure is { } finalError)
-        {
-            throw new InvalidOperationException("The PipeWire stream could not be set up.", finalError);
-        }
+        readyGate.Wait(timeout);
+        if (Failure is { } error)
+            throw new InvalidOperationException("The PipeWire stream could not be set up.", error);
         if (Ready) return true;
         throw new TimeoutException("The PipeWire stream was not ready in time.");
     }
 
-    /// <summary>Starts or resumes rendering, restoring the stream's master volume to unity.</summary>
+    /// <summary>Starts or resumes rendering and asks PipeWire to restore the stream's master volume to unity.</summary>
     /// <exception cref="ObjectDisposedException">The stream has been disposed.</exception>
+    /// <exception cref="InvalidOperationException">The stream has failed or could not be activated.</exception>
     public void Start()
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        if (running) return;
-        running = true;
-        if (threadLoop != 0 && stream != 0)
+        NativeMethods.PwThreadLoopLock(threadLoop);
+        try
         {
-            NativeMethods.PwThreadLoopLock(threadLoop);
-            try
+            if (Failure is { } error)
+                throw new InvalidOperationException("The PipeWire stream has failed.", error);
+            if (running) return;
+
+            ResetMasterVolume();
+            int result = NativeMethods.PwStreamSetActive(stream, true);
+            if (result < 0)
             {
-                ResetMasterVolume();
-                _ = NativeMethods.PwStreamSetActive(stream, true);
+                var activationError = new IOException($"PipeWire could not activate the stream (error {result}).");
+                SetFailure(activationError);
+                throw new InvalidOperationException("The PipeWire stream could not start.", activationError);
             }
-            finally
-            {
-                NativeMethods.PwThreadLoopUnlock(threadLoop);
-            }
+            running = true;
         }
+        finally { NativeMethods.PwThreadLoopUnlock(threadLoop); }
     }
 
     /// <summary>
-    /// Puts the stream's master volume back to 1.0. Aibell applies its own volume, and WirePlumber restores a saved stream volume
-    /// keyed on media.role before the application name, so every "Music" application shares one entry. A master volume of 0.0
-    /// saved there made Aibell play silence, and no desktop mixer shows that value (they change the per-channel volumes, which
-    /// this leaves alone, as it leaves mute alone). Called with the thread loop locked.
+    /// Resets the master gain that WirePlumber can restore for the Music role. Desktop mixer
+    /// channel gains and mute are preserved. Called with the thread loop locked.
     /// </summary>
     private void ResetMasterVolume()
     {
@@ -220,9 +222,6 @@ public sealed unsafe class PipeWireStream : IDisposable
     /// <summary>Stops filling the shared buffer and pauses the PipeWire stream.</summary>
     public void Stop()
     {
-        Interlocked.Exchange(ref drainCompleted, null);
-        Interlocked.Exchange(ref drainRequested, 0);
-        Interlocked.Increment(ref drainGeneration);
         if (!running) return;
         running = false;
         if (threadLoop != 0 && stream != 0)
@@ -230,7 +229,8 @@ public sealed unsafe class PipeWireStream : IDisposable
             NativeMethods.PwThreadLoopLock(threadLoop);
             try
             {
-                _ = NativeMethods.PwStreamSetActive(stream, false);
+                int result = NativeMethods.PwStreamSetActive(stream, false);
+                if (result < 0) SetFailure(new IOException($"PipeWire could not deactivate the stream (error {result})."));
             }
             finally
             {
@@ -239,23 +239,17 @@ public sealed unsafe class PipeWireStream : IDisposable
         }
     }
 
-    internal void RequestDrain(Action completed)
-    {
-        Interlocked.Exchange(ref drainCompleted, completed);
-        Volatile.Write(ref drainRequested, 1);
-    }
+    internal object? QueuedEnd => queuedEnd;
+    internal bool Drained => drained;
 
-    internal void CancelDrain()
+    internal void Drain()
     {
-        Interlocked.Exchange(ref drainCompleted, null);
-        Interlocked.Exchange(ref drainRequested, 0);
-        Interlocked.Increment(ref drainGeneration);
-        if (threadLoop == 0 || stream == 0) return;
         NativeMethods.PwThreadLoopLock(threadLoop);
         try
         {
-            if (Interlocked.Exchange(ref draining, 0) != 0)
-                _ = NativeMethods.PwStreamFlush(stream, false);
+            drainRequested = true;
+            int result = NativeMethods.PwStreamFlush(stream, true);
+            if (result < 0) SetFailure(new IOException($"PipeWire could not drain the stream (error {result})."));
         }
         finally { NativeMethods.PwThreadLoopUnlock(threadLoop); }
     }
@@ -271,6 +265,8 @@ public sealed unsafe class PipeWireStream : IDisposable
             Cleanup();
         }
     }
+
+    private void SetFailure(Exception error) => Interlocked.CompareExchange(ref failure, error, null);
 
     private void Cleanup()
     {
@@ -311,22 +307,24 @@ public sealed unsafe class PipeWireStream : IDisposable
             string message = error != 0
                 ? Marshal.PtrToStringUTF8(error) ?? "The PipeWire stream failed."
                 : "The PipeWire stream failed.";
-            self.failure = new IOException(message);
+            self.SetFailure(new IOException(message));
             self.readyGate.Set();
         }
         else if (state is NativeMethods.PwStreamStatePaused or NativeMethods.PwStreamStateStreaming)
         {
             self.ready = true;
             self.readyGate.Set();
-            // The daemon or session manager can pause a stream by itself (for example while another application plays an
-            // alert sound). When playback is meant to run, wake it again instead of staying silent.
-            if (state == NativeMethods.PwStreamStatePaused && self.running && self.stream != 0)
-                _ = NativeMethods.PwStreamSetActive(self.stream, true);
+            if (state == NativeMethods.PwStreamStatePaused && self.running && self.Ready && !self.drainRequested)
+            {
+                int result = NativeMethods.PwStreamSetActive(self.stream, true);
+                if (result < 0) self.SetFailure(new IOException($"PipeWire could not reactivate the stream (error {result})."));
+            }
         }
-        else if (state == NativeMethods.PwStreamStateUnconnected && self.Ready && self.running)
+        else if (state == NativeMethods.PwStreamStateUnconnected && oldState != NativeMethods.PwStreamStateUnconnected)
         {
-            // The daemon dropped the stream; report it so the engine opens a new one on the next play.
-            self.failure = new IOException("The PipeWire stream was disconnected.");
+            self.ready = false;
+            self.SetFailure(new IOException("The PipeWire stream was disconnected."));
+            self.readyGate.Set();
         }
     }
 
@@ -360,15 +358,8 @@ public sealed unsafe class PipeWireStream : IDisposable
     [UnmanagedCallersOnly]
     private static void OnDrained(nint data)
     {
-        try
-        {
-            if (data != 0 && GCHandle.FromIntPtr(data).Target is PipeWireStream self && !self.disposed)
-            {
-                Interlocked.Exchange(ref self.draining, 0);
-                Interlocked.Exchange(ref self.drainCompleted, null)?.Invoke();
-            }
-        }
-        catch (Exception) { }
+        if (data != 0 && GCHandle.FromIntPtr(data).Target is PipeWireStream self && !self.disposed)
+            self.drained = true;
     }
 
     [UnmanagedCallersOnly]
@@ -380,13 +371,18 @@ public sealed unsafe class PipeWireStream : IDisposable
         NativeMethods.PwBuffer* pwBuffer = NativeMethods.PwStreamDequeueBuffer(self.stream);
         if (pwBuffer == null) return;
 
+        uint renderedFrames = 0;
+        object? end = null;
+        pwBuffer->Size = 0;
         try
         {
             NativeMethods.SpaBuffer* spaBuffer = pwBuffer->Buffer;
             if (spaBuffer == null || spaBuffer->NDatas == 0 || spaBuffer->Datas == null) return;
 
             NativeMethods.SpaData* spaData = &spaBuffer->Datas[0];
-            if (spaData->Data == 0 || spaData->Chunk == null) return;
+            if (spaData->Chunk == null) return;
+            spaData->Chunk->Size = 0;
+            if (spaData->Data == 0) return;
 
             int stride = Channels * sizeof(float);
             uint maxFrames = spaData->MaxSize / (uint)stride;
@@ -397,16 +393,18 @@ public sealed unsafe class PipeWireStream : IDisposable
                 : Math.Min(maxFrames, (uint)BufferFrames);
 
             Span<float> destination = new((void*)spaData->Data, (int)(requested * (uint)Channels));
-            if (self.running)
+            if (self.running && self.failure is null && self.queueError == 0)
             {
-                try { self.render(destination); }
+                try
+                {
+                    end = self.render(destination);
+                    renderedFrames = requested;
+                }
                 catch (Exception exception)
                 {
                     destination.Clear();
-                    self.failure = exception;
-                    self.running = false;
+                    self.SetFailure(exception);
                 }
-                Interlocked.Add(ref self.framesWritten, requested);
             }
             else
             {
@@ -417,39 +415,22 @@ public sealed unsafe class PipeWireStream : IDisposable
             spaData->Chunk->Stride = stride;
             spaData->Chunk->Size = requested * (uint)stride;
             spaData->Chunk->Flags = 0;
+            pwBuffer->Size = requested;
         }
         catch (Exception exception)
         {
-            self.failure = exception;
-            self.running = false;
+            self.SetFailure(exception);
         }
         finally
         {
-            _ = NativeMethods.PwStreamQueueBuffer(self.stream, pwBuffer);
-        }
-        if (Interlocked.Exchange(ref self.drainRequested, 0) != 0)
-        {
-            int generation = Volatile.Read(ref self.drainGeneration);
-            _ = Task.Run(() => self.BeginDrain(generation));
-        }
-    }
-
-    private void BeginDrain(int generation)
-    {
-        lock (lifetimeGate)
-        {
-            if (disposed || !running || generation != Volatile.Read(ref drainGeneration) || Volatile.Read(ref drainCompleted) is null) return;
-            NativeMethods.PwThreadLoopLock(threadLoop);
-            try
+            int result = NativeMethods.PwStreamQueueBuffer(self.stream, pwBuffer);
+            if (result < 0) self.queueError = result;
+            else
             {
-                if (!disposed && running && generation == Volatile.Read(ref drainGeneration) && Volatile.Read(ref drainCompleted) is not null)
-                {
-                    int result = NativeMethods.PwStreamFlush(stream, true);
-                    if (result < 0) failure = new IOException($"PipeWire could not drain the stream (error {result}).");
-                    else Volatile.Write(ref draining, 1);
-                }
+                if (renderedFrames > 0) Interlocked.Add(ref self.framesWritten, renderedFrames);
+                // The control thread may drain as soon as it observes this marker.
+                if (end is not null) self.queuedEnd = end;
             }
-            finally { NativeMethods.PwThreadLoopUnlock(threadLoop); }
         }
     }
 

@@ -6,10 +6,12 @@ namespace ManagedPipeWire;
 public sealed class PipeWirePlaybackEngine : IDisposable
 {
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan PlaybackPollInterval = TimeSpan.FromMilliseconds(20);
+    private const int PositionIntervalMilliseconds = 200;
     private readonly object gate = new();
     private readonly object stateLock = new();
     private readonly string nodeName;
-    private readonly Timer positionTimer;
+    private readonly Timer playbackTimer;
     private PlaybackSnapshot snapshot = new(PlaybackStatus.Stopped, null, TimeSpan.Zero, 0.8, false);
     private double playbackRate = 1.0;
     private EqualizerSettings equalizer = EqualizerSettings.Flat;
@@ -21,8 +23,9 @@ public sealed class PipeWirePlaybackEngine : IDisposable
     private volatile DecodePipeline? rendering;
     private TimeSpan pendingStart;
     private long generation;
-    private int endHandled;
-    private int endVersion;
+    private bool opening;
+    private bool draining;
+    private long lastPositionUpdate;
     private volatile float targetGain = 0.8f;
     private float currentGain = 0.8f;
     private bool disposed;
@@ -35,7 +38,7 @@ public sealed class PipeWirePlaybackEngine : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(nodeName);
         this.nodeName = nodeName;
-        positionTimer = new Timer(_ => Guarded(PublishPosition, "updating the playback position"), null, Timeout.Infinite, Timeout.Infinite);
+        playbackTimer = new Timer(_ => PollPlayback(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
     /// <summary>Gets the current transport state, source position, volume, and any playback error.</summary>
@@ -74,7 +77,8 @@ public sealed class PipeWirePlaybackEngine : IDisposable
 
     /// <summary>Starts the loaded track or resumes paused playback.</summary>
     /// <param name="cancellationToken">Cancels opening and buffering the source.</param>
-    /// <returns>A task that completes once playback starts or the request is superseded.</returns>
+    /// <returns>A task that completes once playback starts or the request is superseded. A pause,
+    /// stop, load, or newer play request can supersede a pending start.</returns>
     /// <exception cref="InvalidOperationException">No track is loaded, or the stream or source could not start.</exception>
     /// <exception cref="ObjectDisposedException">The engine has been disposed.</exception>
     /// <exception cref="OperationCanceledException">The request was canceled.</exception>
@@ -82,7 +86,6 @@ public sealed class PipeWirePlaybackEngine : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         PlaybackTrack track;
-        TimeSpan start;
         long mine;
         lock (gate)
         {
@@ -90,76 +93,88 @@ public sealed class PipeWirePlaybackEngine : IDisposable
             track = Snapshot.Track ?? throw new InvalidOperationException("Load a track before starting playback.");
             if (pipeline is not null)
             {
-                EnsureStream().Start();
-                positionTimer.Change(TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(200));
+                try { StartPlayback(); }
+                catch (Exception exception)
+                {
+                    pendingStart = ClampPosition(pipeline.Position, track);
+                    throw ReportStartFailure(exception);
+                }
                 Publish(current => current with { Status = PlaybackStatus.Playing, Error = null, ErrorDetails = null });
                 return;
             }
             mine = ++generation;
-            start = pendingStart;
-            pendingStart = TimeSpan.Zero;
+            opening = true;
         }
 
+        IPcmSource? source = null;
         DecodePipeline? opened = null;
         try
         {
             uint deviceRate;
-            double speed;
             lock (gate)
             {
                 // The stream has to be open before the decoder, because the rate PipeWire agreed on
                 // is the rate the audio is decoded at.
                 if (disposed || mine != generation) return;
                 deviceRate = EnsureStream().SampleRate;
-                speed = playbackRate;
             }
-            IPcmSource source = await track.OpenSource(deviceRate, cancellationToken).ConfigureAwait(false);
-            try
-            {
-                opened = new DecodePipeline(source, deviceRate, DecodePipeline.FrameAt(start, deviceRate), speed);
-            }
-            catch
-            {
-                source.Dispose();
-                throw;
-            }
-            await Task.Run(() => opened.WaitUntilReady(StartTimeout, cancellationToken), cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            opened?.Dispose();
-            throw;
-        }
-        catch (Exception exception)
-        {
-            opened?.Dispose();
-            string message = exception is NotSupportedException or InvalidOperationException ? exception.Message
-                : $"The PipeWire player could not play this track: {exception.Message}";
+            source = await track.OpenSource(deviceRate, cancellationToken).ConfigureAwait(false);
+            TimeSpan start;
+            double speed;
             lock (gate)
             {
-                if (mine == generation) Publish(current => current with { Status = PlaybackStatus.Faulted, Error = message, ErrorDetails = exception.ToString() });
-            }
-            throw new InvalidOperationException(message, exception);
-        }
-
-        lock (gate)
-        {
-            if (disposed || mine != generation || cancellationToken.IsCancellationRequested)
-            {
-                opened.Dispose();
+                if (disposed || mine != generation) return;
                 cancellationToken.ThrowIfCancellationRequested();
-                return;
+                start = pendingStart;
+                speed = playbackRate;
+                opened = new DecodePipeline(source, deviceRate, DecodePipeline.FrameAt(start, deviceRate), speed);
+                source = null; // The producer now owns the source.
             }
-            pipeline = opened;
-            endHandled = 0;
-            rendering = opened;
-            EnsureStream().Start();
-            Publish(current => current with { Status = PlaybackStatus.Playing, Position = start, Error = null, ErrorDetails = null });
-            positionTimer.Change(TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(200));
+            await Task.Run(() => opened.WaitUntilReady(StartTimeout, cancellationToken), cancellationToken).ConfigureAwait(false);
+            lock (gate)
+            {
+                if (disposed || mine != generation) return;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (opened.Failure is { } error) throw new InvalidDataException(error.Message, error);
+
+                if (start != pendingStart || speed != playbackRate)
+                    opened.SetStart(pendingStart, playbackRate);
+
+                pipeline = opened;
+                rendering = opened;
+                opened = null;
+                StartPlayback();
+                start = pendingStart;
+                pendingStart = TimeSpan.Zero;
+                opening = false;
+                Publish(current => current with { Status = PlaybackStatus.Playing, Position = start, Error = null, ErrorDetails = null });
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            lock (gate)
+            {
+                if (disposed || mine != generation) return;
+                throw ReportStartFailure(exception);
+            }
+        }
+        finally
+        {
+            lock (gate)
+            {
+                if (mine == generation && opening)
+                {
+                    opening = false;
+                    CloseStream();
+                }
+            }
+            opened?.Dispose();
+            try { source?.Dispose(); }
+            catch (Exception) { /* An abandoned source must not replace the start request's result. */ }
         }
     }
 
-    /// <summary>Pauses active playback and retains the source and position for resuming.</summary>
+    /// <summary>Pauses playback, or supersedes a pending start while retaining the requested position.</summary>
     /// <param name="cancellationToken">Cancels the request before it is processed.</param>
     /// <returns>A task that completes after the pause request is processed.</returns>
     /// <exception cref="ObjectDisposedException">The engine has been disposed.</exception>
@@ -169,13 +184,19 @@ public sealed class PipeWirePlaybackEngine : IDisposable
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (pipeline is null || Snapshot.Status != PlaybackStatus.Playing) return Task.CompletedTask;
-            stream?.Stop();
-            Interlocked.Increment(ref endVersion);
-            endHandled = 0;
-            positionTimer.Change(Timeout.Infinite, Timeout.Infinite);
-            TimeSpan position = pipeline.Position;
-            Publish(current => current with { Status = PlaybackStatus.Paused, Position = ClampPosition(position, current.Track) });
+            if (opening)
+            {
+                ReleasePipeline();
+                Publish(current => current with { Status = PlaybackStatus.Paused, Position = pendingStart });
+            }
+            else if (pipeline is not null && Snapshot.Status == PlaybackStatus.Playing)
+            {
+                if (draining) CloseStream();
+                else stream?.Stop();
+                playbackTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                TimeSpan position = pipeline.Position;
+                Publish(current => current with { Status = PlaybackStatus.Paused, Position = ClampPosition(position, current.Track) });
+            }
         }
         return Task.CompletedTask;
     }
@@ -213,10 +234,8 @@ public sealed class PipeWirePlaybackEngine : IDisposable
             TimeSpan clamped = ClampPosition(position, track);
             if (pipeline is { } active)
             {
-                stream?.CancelDrain();
-                Interlocked.Increment(ref endVersion);
-                endHandled = 0;
                 active.Seek(clamped);
+                RestartAfterDrain();
             }
             else
             {
@@ -272,9 +291,7 @@ public sealed class PipeWirePlaybackEngine : IDisposable
             if (disposed) return;
             disposed = true;
             ReleasePipeline();
-            positionTimer.Dispose();
-            stream?.Dispose();
-            stream = null;
+            playbackTimer.Dispose();
         }
     }
 
@@ -306,10 +323,8 @@ public sealed class PipeWirePlaybackEngine : IDisposable
             playbackRate = rate;
             if (pipeline is { } active)
             {
-                stream?.CancelDrain();
-                Interlocked.Increment(ref endVersion);
-                endHandled = 0;
                 active.SetRate(rate);
+                RestartAfterDrain();
             }
         }
         return Task.CompletedTask;
@@ -383,15 +398,9 @@ public sealed class PipeWirePlaybackEngine : IDisposable
 
     private PipeWireStream EnsureStream()
     {
-        // A stream that failed (the daemon dropped it, or a render error) never recovers; reusing it left playback dead until a restart.
-        if (stream is { Failure: not null })
-        {
-            stream.Dispose();
-            stream = null;
-            equalizerProcessor = null;
-        }
+        if (stream is { Ready: false }) CloseStream();
         if (stream is not null) return stream;
-        PipeWireStream opened = new(Render, nodeName);
+        PipeWireStream opened = PipeWireStream.OpenPlayback(Render, nodeName);
         try
         {
             opened.WaitUntilReady(StartTimeout);
@@ -411,34 +420,70 @@ public sealed class PipeWirePlaybackEngine : IDisposable
     private void ReleasePipeline()
     {
         generation++;
-        Interlocked.Increment(ref endVersion);
-        positionTimer.Change(Timeout.Infinite, Timeout.Infinite);
-        stream?.Stop();
+        opening = false;
+        playbackTimer.Change(Timeout.Infinite, Timeout.Infinite);
         rendering = null;
+        CloseStream();
         pipeline?.Dispose();
         pipeline = null;
     }
 
-    // Runs on the audio thread: copy decoded frames, apply the volume with a short ramp (no clicks), and report the end.
-    private void Render(Span<float> buffer)
+    private void CloseStream()
+    {
+        stream?.Dispose();
+        stream = null;
+        draining = false;
+        equalizerProcessor = null;
+    }
+
+    private void StartPlayback()
+    {
+        EnsureStream().Start();
+        lastPositionUpdate = Environment.TickCount64;
+        playbackTimer.Change(PlaybackPollInterval, PlaybackPollInterval);
+    }
+
+    private void RestartAfterDrain()
+    {
+        if (!draining) return;
+        // PipeWire's drained event has no request ID. Retire the stream so its drain
+        // can neither stop processing new audio nor complete a later drain.
+        CloseStream();
+        if (Snapshot.Status != PlaybackStatus.Playing) return;
+        try { StartPlayback(); }
+        catch (Exception exception)
+        {
+            throw ReportStartFailure(exception);
+        }
+    }
+
+    private InvalidOperationException ReportStartFailure(Exception error)
+    {
+        string message = error is NotSupportedException or InvalidOperationException ? error.Message
+            : $"The PipeWire player could not play this track: {error.Message}";
+        ReleasePipeline();
+        Publish(current => current with { Status = PlaybackStatus.Faulted, Error = message, ErrorDetails = error.ToString() });
+        return new InvalidOperationException(message, error);
+    }
+
+    // Runs on the audio thread: copy and process PCM, then return the end of this decode epoch.
+    private object? Render(Span<float> buffer)
     {
         DecodePipeline? active = rendering;
         if (active is null)
         {
             buffer.Clear();
-            return;
+            return null;
         }
-        active.Render(buffer);
+        object? end = active.Render(buffer);
         equalizerProcessor?.Process(buffer);
         spectrum.Write(buffer);
         balanceProcessor.Process(buffer);
         float from = currentGain, to = targetGain;
-        if (from == 1f && to == 1f)
+        if (from == to)
         {
-        }
-        else if (from == to)
-        {
-            for (int i = 0; i < buffer.Length; i++) buffer[i] *= to;
+            if (to != 1f)
+                for (int i = 0; i < buffer.Length; i++) buffer[i] *= to;
         }
         else
         {
@@ -451,68 +496,62 @@ public sealed class PipeWirePlaybackEngine : IDisposable
             }
             currentGain = to;
         }
-        if (active.Finished && Interlocked.Exchange(ref endHandled, 1) == 0)
-        {
-            int version = Volatile.Read(ref endVersion);
-            stream?.RequestDrain(() => _ = Task.Run(() => Guarded(() => HandleEnd(active, version), "finishing the track")));
-        }
+        return end;
     }
 
-    // Background work must never let an exception escape: on a thread-pool or timer thread that would end the process, with nothing
-    // shown to the user. The failure is published as a Faulted snapshot instead, carrying the full exception for the log.
-    private void Guarded(Action work, string what)
+    private void PollPlayback()
     {
+        // Timer callbacks can overlap. A later poll can handle anything this poll skips.
+        if (!Monitor.TryEnter(gate)) return;
         try
         {
-            work();
+            if (pipeline is not { } active || stream is not { } output || Snapshot.Status != PlaybackStatus.Playing) return;
+            if (output.Failure is { } streamFailure)
+            {
+                ReportPlaybackFailure(streamFailure, "The PipeWire player failed");
+                return;
+            }
+            if (!draining && active.IsFinished(output.QueuedEnd))
+            {
+                draining = true;
+                output.Drain();
+            }
+            if (draining && output.Drained)
+            {
+                if (active.Failure is { } sourceFailure)
+                {
+                    ReportPlaybackFailure(sourceFailure, "The PipeWire player could not continue this track");
+                    return;
+                }
+                TimeSpan position = active.Position;
+                ReleasePipeline();
+                Publish(current => current with { Status = PlaybackStatus.Ended, Position = current.Track?.Duration ?? position });
+                return;
+            }
+            long now = Environment.TickCount64;
+            if (now - lastPositionUpdate < PositionIntervalMilliseconds) return;
+            lastPositionUpdate = now;
+            Publish(current => current with { Position = ClampPosition(active.Position, current.Track) });
         }
         catch (Exception exception)
         {
+            if (disposed) return;
             try
             {
-                lock (gate) { if (!disposed) ReleasePipeline(); }
-                Publish(current => current with { Status = PlaybackStatus.Faulted, Error = $"The PipeWire player failed while {what}: {exception.Message}", ErrorDetails = exception.ToString() });
+                ReportPlaybackFailure(exception, "The PipeWire player failed while updating playback");
             }
             catch (Exception)
             {
                 // Nothing more can be done from here; the original failure was the one that mattered.
             }
         }
+        finally { Monitor.Exit(gate); }
     }
 
-    private void HandleEnd(DecodePipeline finished, int version)
+    private void ReportPlaybackFailure(Exception error, string message)
     {
-        lock (gate)
-        {
-            if (disposed || version != Volatile.Read(ref endVersion) || !ReferenceEquals(pipeline, finished) || !finished.Finished) return;
-            Exception? failure = finished.Failure;
-            ReleasePipeline();
-            if (failure is not null)
-            {
-                string message = $"The PipeWire player could not continue this track: {failure.Message}";
-                Publish(current => current with { Status = PlaybackStatus.Faulted, Error = message, ErrorDetails = failure.ToString() });
-            }
-            else
-            {
-                Publish(current => current with { Status = PlaybackStatus.Ended, Position = current.Track?.Duration ?? finished.Position });
-            }
-        }
-    }
-
-    private void PublishPosition()
-    {
-        lock (gate)
-        {
-            if (pipeline is not { } active || Snapshot.Status != PlaybackStatus.Playing) return;
-            if (stream?.Failure is { } streamFailure)
-            {
-                ReleasePipeline();
-                Publish(current => current with { Status = PlaybackStatus.Faulted, Error = $"The PipeWire player failed: {streamFailure.Message}", ErrorDetails = streamFailure.ToString() });
-                return;
-            }
-
-            Publish(current => current with { Position = ClampPosition(active.Position, current.Track) });
-        }
+        ReleasePipeline();
+        Publish(current => current with { Status = PlaybackStatus.Faulted, Error = $"{message}: {error.Message}", ErrorDetails = error.ToString() });
     }
 
     private static TimeSpan ClampPosition(TimeSpan position, PlaybackTrack? track) =>

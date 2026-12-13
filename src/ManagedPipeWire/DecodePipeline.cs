@@ -21,13 +21,14 @@ internal sealed class DecodePipeline : IDisposable
     private volatile float rate = 1f;
     private bool stretching;
     private long pendingSeek = -1;
-    private int epoch;
-    private volatile bool endOfSource;
+    private volatile object epoch = new();
+    private volatile object? endOfSource;
     private bool disposed;
     private Exception? failure;
 
     public DecodePipeline(IPcmSource source, uint sampleRate, long startFrame, double rate = 1.0)
     {
+        ArgumentNullException.ThrowIfNull(source);
         this.rate = (float)rate;
         this.source = source;
         this.sampleRate = sampleRate;
@@ -46,14 +47,9 @@ internal sealed class DecodePipeline : IDisposable
         }
     }
 
-    /// <summary>True once the source is exhausted and every decoded frame has been played.</summary>
-    public bool Finished
-    {
-        get
-        {
-            return endOfSource && ring.Available == 0 && Interlocked.Read(ref pendingSeek) < 0;
-        }
-    }
+    /// <summary>Checks that the end belongs to the current decode position and the ring is empty.</summary>
+    public bool IsFinished(object? observed) =>
+        observed is not null && ReferenceEquals(observed, endOfSource) && ReferenceEquals(observed, epoch) && ring.Available == 0;
 
     /// <summary>Waits until about a quarter second is decoded, the source ends or decoding fails; throws the decoder's failure.</summary>
     public void WaitUntilReady(TimeSpan timeout, CancellationToken cancellationToken)
@@ -97,6 +93,15 @@ internal sealed class DecodePipeline : IDisposable
         }
     }
 
+    public void SetStart(TimeSpan position, double newRate)
+    {
+        lock (gate)
+        {
+            rate = (float)newRate;
+            SeekFrameLocked(FrameAt(position, sampleRate));
+        }
+    }
+
     private void SeekFrame(long frame)
     {
         lock (gate) SeekFrameLocked(frame);
@@ -104,13 +109,15 @@ internal sealed class DecodePipeline : IDisposable
 
     private void SeekFrameLocked(long frame)
     {
+        epoch = new object();
         pendingSeek = frame;
-        epoch++;
         // The frames of the old position are dropped rather than played.
         ring.DiscardAll();
         baseFrame = frame;
         sourcePosition = 0;
-        endOfSource = false;
+        // A failed producer has already exited. Publish its end for the new position
+        // so the remaining native audio can drain and the engine can report the error.
+        endOfSource = failure is null ? null : epoch;
         Monitor.PulseAll(gate);
     }
 
@@ -118,11 +125,13 @@ internal sealed class DecodePipeline : IDisposable
     /// Copies decoded frames into <paramref name="output"/> (called from the audio thread); the rest is filled with silence. This runs on
     /// a realtime thread, so it takes no lock and allocates nothing.
     /// </summary>
-    public int Render(Span<float> output)
+    /// <returns>The decode epoch that ended in this render, or <see langword="null"/> while decoding continues.</returns>
+    public object? Render(Span<float> output)
     {
+        object observed = epoch;
         int copied = ring.Read(output);
         output[(copied * AudioChannels.Channels)..].Clear();
-        return copied;
+        return IsFinished(observed) ? observed : null;
     }
 
     private void Produce()
@@ -133,10 +142,10 @@ internal sealed class DecodePipeline : IDisposable
             while (true)
             {
                 long seekTo;
-                int observed;
+                object observed;
                 lock (gate)
                 {
-                    while (!disposed && pendingSeek < 0 && endOfSource) Monitor.Wait(gate);
+                    while (!disposed && pendingSeek < 0 && endOfSource is not null) Monitor.Wait(gate);
                     if (disposed) return;
                     seekTo = pendingSeek;
                     pendingSeek = -1;
@@ -193,7 +202,7 @@ internal sealed class DecodePipeline : IDisposable
                     lock (gate)
                     {
                         if (observed != epoch) continue;
-                        endOfSource = true;
+                        endOfSource = observed;
                     }
                     ready.Set();
                 }
@@ -204,14 +213,14 @@ internal sealed class DecodePipeline : IDisposable
             lock (gate)
             {
                 failure = exception;
-                endOfSource = true;
+                endOfSource = epoch;
             }
             ready.Set();
         }
     }
 
     // Copies decoded frames into the ring; false when a seek or rate change made them obsolete.
-    private bool Write(float[] data, int frames, int observed, double frameRate)
+    private bool Write(float[] data, int frames, object observed, double frameRate)
     {
         int done = 0;
         while (done < frames)

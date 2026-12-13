@@ -12,17 +12,24 @@ namespace ManagedPipeWire.Tests;
 [NonParallelizable]
 public sealed class PipeWirePlaybackTests
 {
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
     private static PlaybackTrack ATrack(TimeSpan duration) =>
         new((rate, _) => ValueTask.FromResult<IPcmSource>(new TestTone(rate, duration)), duration);
 
     // Generate finite, seekable PCM at the actual output rate so the integration tests are portable.
-    private sealed class TestTone(uint sampleRate, TimeSpan duration) : IPcmSource
+    private sealed class TestTone(uint sampleRate, TimeSpan duration, Action? beforeFirstRead = null) : IPcmSource
     {
         private readonly long length = (long)(duration.TotalSeconds * sampleRate);
         private long position;
+        private Action? firstRead = beforeFirstRead;
+        public TaskCompletionSource<long> FirstSeek { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public int Read(Span<float> destination, int frames)
         {
+            Action? beforeRead = firstRead;
+            firstRead = null;
+            beforeRead?.Invoke();
             int count = (int)Math.Min(frames, length - position);
             for (int i = 0; i < count; i++)
             {
@@ -38,10 +45,11 @@ public sealed class PipeWirePlaybackTests
         {
             if (frame < 0 || frame > length) return false;
             position = frame;
+            FirstSeek.TrySetResult(frame);
             return true;
         }
 
-        public void Dispose() { }
+        public void Dispose() => Disposed.TrySetResult();
     }
 
     private static void RequirePipeWire()
@@ -128,11 +136,166 @@ public sealed class PipeWirePlaybackTests
     public void RenderFailure_IsReportedWithoutEscapingTheNativeCallback()
     {
         RequirePipeWire();
-        using var stream = new PipeWireStream(_ => throw new InvalidOperationException("render failed"));
+        int callbacks = 0;
+        using var stream = new PipeWireStream(_ =>
+        {
+            Interlocked.Increment(ref callbacks);
+            throw new InvalidOperationException("render failed");
+        });
         stream.WaitUntilReady(TimeSpan.FromSeconds(5));
         stream.Start();
         Assert.That(SpinWait.SpinUntil(() => stream.Failure is not null, TimeSpan.FromSeconds(5)), Is.True);
         Assert.That(stream.Failure!.Message, Is.EqualTo("render failed"));
+        Assert.That(stream.Ready, Is.False);
+        Assert.That(() => stream.Start(), Throws.InvalidOperationException.With.InnerException.SameAs(stream.Failure));
+        stream.Stop();
+        Assert.That(callbacks, Is.EqualTo(1));
+        Assert.That(stream.FramesWritten, Is.Zero);
+    }
+
+    [Test]
+    public async Task SeekWhileOpeningIsAppliedToTheSourceThatArrives()
+    {
+        RequirePipeWire();
+        using var engine = new PipeWirePlaybackEngine();
+        await engine.SetMutedAsync(true);
+        var opening = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var supply = new TaskCompletionSource<IPcmSource>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await engine.LoadAsync(new PlaybackTrack((rate, _) =>
+        {
+            opening.SetResult(rate);
+            return new ValueTask<IPcmSource>(supply.Task);
+        }));
+        Task start = engine.PlayAsync();
+        uint sampleRate = await opening.Task.WaitAsync(Timeout);
+        TimeSpan target = TimeSpan.FromSeconds(10);
+        await engine.SeekAsync(target);
+        var source = new TestTone(sampleRate, TimeSpan.FromSeconds(20));
+        supply.SetResult(source);
+
+        await start.WaitAsync(Timeout);
+        Assert.That(await source.FirstSeek.Task.WaitAsync(Timeout), Is.EqualTo(10L * sampleRate));
+        await AssertPlaybackAdvancesAsync(engine, target);
+    }
+
+    [Test]
+    public async Task PauseWhileOpeningDisposesTheSupersededSourceAndPreservesTheSeek()
+    {
+        RequirePipeWire();
+        using var engine = new PipeWirePlaybackEngine();
+        await engine.SetMutedAsync(true);
+        var opening = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var supply = new TaskCompletionSource<IPcmSource>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reopened = new TaskCompletionSource<TestTone>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TimeSpan duration = TimeSpan.FromSeconds(20);
+        await engine.LoadAsync(new PlaybackTrack((rate, _) =>
+        {
+            if (opening.TrySetResult(rate)) return new ValueTask<IPcmSource>(supply.Task);
+            var replacement = new TestTone(rate, duration);
+            reopened.SetResult(replacement);
+            return ValueTask.FromResult<IPcmSource>(replacement);
+        }, duration));
+        Task start = engine.PlayAsync();
+        uint sampleRate = await opening.Task.WaitAsync(Timeout);
+        TimeSpan target = TimeSpan.FromSeconds(10);
+        await engine.SeekAsync(target);
+        await engine.PauseAsync();
+
+        var superseded = new TestTone(sampleRate, duration);
+        supply.SetResult(superseded);
+        await start.WaitAsync(Timeout);
+        await superseded.Disposed.Task.WaitAsync(Timeout);
+        Assert.That(engine.Snapshot.Status, Is.EqualTo(PlaybackStatus.Paused));
+        Assert.That(engine.Snapshot.Position, Is.EqualTo(target));
+
+        await engine.PlayAsync().WaitAsync(Timeout);
+        TestTone source = await reopened.Task.WaitAsync(Timeout);
+        Assert.That(await source.FirstSeek.Task.WaitAsync(Timeout), Is.EqualTo(10L * sampleRate));
+        await AssertPlaybackAdvancesAsync(engine, target);
+    }
+
+    [Test]
+    public async Task SeekAndSpeedChangeDuringPrebufferingApplyBeforeTheTrackPlays()
+    {
+        RequirePipeWire();
+        using var engine = new PipeWirePlaybackEngine();
+        await engine.SetMutedAsync(true);
+        using var releaseRead = new ManualResetEventSlim();
+        var reading = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestTone? source = null;
+        await engine.LoadAsync(new PlaybackTrack((rate, _) => ValueTask.FromResult<IPcmSource>(
+            source = new TestTone(rate, TimeSpan.FromSeconds(20), () =>
+            {
+                reading.SetResult(rate);
+                if (!releaseRead.Wait(Timeout)) throw new TimeoutException("The test did not release the PCM producer.");
+            }))));
+
+        Task start = engine.PlayAsync();
+        uint sampleRate = await reading.Task.WaitAsync(Timeout);
+        TimeSpan target = TimeSpan.FromSeconds(5.39);
+        await engine.SeekAsync(target);
+        await engine.SetRateAsync(2);
+        releaseRead.Set();
+
+        await start.WaitAsync(Timeout);
+        Assert.That(await source!.FirstSeek.Task.WaitAsync(Timeout), Is.EqualTo(DecodePipeline.FrameAt(target, sampleRate)));
+        Assert.That(engine.Rate, Is.EqualTo(2));
+        await AssertPlaybackAdvancesAsync(engine, target);
+    }
+
+    [Test]
+    public async Task CanceledOpeningDisposesTheSourceAndPreservesTheNextStartPosition()
+    {
+        RequirePipeWire();
+        using var engine = new PipeWirePlaybackEngine();
+        await engine.SetMutedAsync(true);
+        using var cancellation = new CancellationTokenSource();
+        var opening = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var supply = new TaskCompletionSource<IPcmSource>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reopened = new TaskCompletionSource<TestTone>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TimeSpan duration = TimeSpan.FromSeconds(20);
+        await engine.LoadAsync(new PlaybackTrack((rate, _) =>
+        {
+            if (opening.TrySetResult(rate)) return new ValueTask<IPcmSource>(supply.Task);
+            var replacement = new TestTone(rate, duration);
+            reopened.SetResult(replacement);
+            return ValueTask.FromResult<IPcmSource>(replacement);
+        }, duration));
+        TimeSpan target = TimeSpan.FromSeconds(10);
+        await engine.SeekAsync(target);
+        Task start = engine.PlayAsync(cancellation.Token);
+        uint sampleRate = await opening.Task.WaitAsync(Timeout);
+        cancellation.Cancel();
+        var canceledSource = new TestTone(sampleRate, duration);
+        supply.SetResult(canceledSource);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await start.WaitAsync(Timeout));
+        await canceledSource.Disposed.Task.WaitAsync(Timeout);
+        Assert.That(engine.Snapshot.Status, Is.EqualTo(PlaybackStatus.Stopped));
+        Assert.That(engine.Snapshot.Position, Is.EqualTo(target));
+
+        await engine.PlayAsync().WaitAsync(Timeout);
+        TestTone source = await reopened.Task.WaitAsync(Timeout);
+        Assert.That(await source.FirstSeek.Task.WaitAsync(Timeout), Is.EqualTo(10L * sampleRate));
+        await AssertPlaybackAdvancesAsync(engine, target);
+    }
+
+    [Test]
+    public async Task ATrackCanDrainAgainAfterSeekingNearItsEnd()
+    {
+        RequirePipeWire();
+        using var engine = new PipeWirePlaybackEngine();
+        TimeSpan duration = TimeSpan.FromSeconds(2);
+        await engine.SetMutedAsync(true);
+        await engine.LoadAsync(ATrack(duration));
+        await engine.PlayAsync();
+
+        await engine.SeekAsync(TimeSpan.FromSeconds(1.85));
+        await engine.SeekAsync(TimeSpan.FromSeconds(1));
+        await engine.SetRateAsync(1.5);
+        PlaybackSnapshot final = await WaitForPlaybackAsync(engine, null, Timeout);
+        Assert.That(final.Status, Is.EqualTo(PlaybackStatus.Ended), final.Error);
+        Assert.That(final.Position, Is.EqualTo(duration));
     }
 
     [Test]

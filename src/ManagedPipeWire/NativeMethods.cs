@@ -14,6 +14,7 @@ internal static partial class NativeMethods
     public const uint PwIdAny = 0xffffffffu;
 
     public const uint PwStreamFlagAutoconnect = 1 << 0;
+    public const uint PwStreamFlagInactive = 1 << 1;
     public const uint PwStreamFlagMapBuffers = 1 << 2;
     public const uint PwStreamFlagRtProcess = 1 << 4;
 
@@ -75,7 +76,7 @@ internal static partial class NativeMethods
     {
         public SpaBuffer* Buffer;
         public nint UserData;
-        /// <summary>The sum of the buffers queued in the stream (pw_buffer.size); it sits before <see cref="Requested"/>.</summary>
+        /// <summary>The number of frames in this buffer, used by PipeWire to count queued frames.</summary>
         public ulong Size;
         public ulong Requested;
         public ulong Time;
