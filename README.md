@@ -1,16 +1,10 @@
-<div align="center">
-
 # ManagedPipeWire
 
 **Play stereo PCM through PipeWire from .NET.**
 
-![.NET 10](https://img.shields.io/badge/.NET-10-512bd4?logo=dotnet)
-![Linux playback](https://img.shields.io/badge/playback-Linux-FCC624?logo=linux&logoColor=black)
-[![MIT license](https://img.shields.io/badge/license-MIT-0891b2)](LICENSE)
+![.NET 10](https://img.shields.io/badge/.NET-10-512bd4?logo=dotnet) ![Linux playback](https://img.shields.io/badge/playback-Linux-FCC624?logo=linux&logoColor=black) [![MIT license](https://img.shields.io/badge/license-MIT-0891b2)](https://github.com/tiglate/ManagedPipeWire/blob/main/LICENSE)
 
-[Quick start](#quick-start) · [Playback guide](docs/playback.md) · [Build and test](#build-and-test)
-
-</div>
+[Quick start](https://github.com/tiglate/ManagedPipeWire#quick-start) · [Playback guide](https://github.com/tiglate/ManagedPipeWire/blob/main/docs/playback.md) · [Build and test](https://github.com/tiglate/ManagedPipeWire#build-and-test)
 
 ManagedPipeWire connects a .NET application to the default audio sink in its PipeWire session. It was extracted from the Aibell music player and has no managed runtime package dependencies. Pair it with [libaibell](https://github.com/tiglate/libaibell) to decode audio files, or feed it samples from your own decoder, generator, or mixer.
 
@@ -25,7 +19,13 @@ Both APIs take interleaved stereo `float` samples in left/right order. A frame i
 
 Build with the [.NET 10 SDK](https://dotnet.microsoft.com/download). Playback requires little-endian Linux, PipeWire **0.3.70 or later**, a running daemon, and a session manager such as WirePlumber with an available audio sink.
 
-Reference the project from a .NET 10 application and adjust the path to match your checkout.
+Install the package in a .NET 10 application.
+
+```bash
+dotnet package add ManagedPipeWire
+```
+
+To build against a local checkout, add a project reference and adjust the path.
 
 ```xml
 <ItemGroup>
@@ -70,7 +70,7 @@ The callback runs on PipeWire's realtime thread. Fill the entire buffer, use zer
 
 ## Play decoded audio
 
-Implement [`IPcmSource`](src/ManagedPipeWire/IPcmSource.cs) around a decoder or generator. Give the engine a [`PlaybackTrack`](src/ManagedPipeWire/PlaybackTrack.cs) whose factory opens a fresh source at the requested sample rate. The engine takes ownership of that source.
+Implement [`IPcmSource`](https://github.com/tiglate/ManagedPipeWire/blob/main/src/ManagedPipeWire/IPcmSource.cs) around a decoder or generator. Give the engine a [`PlaybackTrack`](https://github.com/tiglate/ManagedPipeWire/blob/main/src/ManagedPipeWire/PlaybackTrack.cs) whose factory opens a fresh source at the requested sample rate. The engine takes ownership of that source.
 
 ```csharp
 using var engine = new PipeWirePlaybackEngine(nodeName: "My player");
@@ -85,7 +85,7 @@ await engine.SeekAsync(TimeSpan.FromSeconds(10));
 await engine.PlayAsync();
 ```
 
-See the [playback guide](docs/playback.md) for a complete engine example, the source contract, transport behavior, and troubleshooting.
+See the [playback guide](https://github.com/tiglate/ManagedPipeWire/blob/main/docs/playback.md) for a complete engine example, the source contract, transport behavior, and troubleshooting.
 
 ## Build and test
 
@@ -109,4 +109,4 @@ Open the generated `coverage.cobertura.xml` under `TestResults/coverage/`. Run w
 
 ## License
 
-ManagedPipeWire is [MIT licensed](LICENSE).
+ManagedPipeWire is [MIT licensed](https://github.com/tiglate/ManagedPipeWire/blob/main/LICENSE).
